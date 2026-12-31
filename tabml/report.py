@@ -16,6 +16,8 @@ def format_report(r: TrainResult) -> str:
              f"trained in {r.elapsed_s}s",
              ""]
 
+    if r.group is not None:
+        lines.append(f"  Holdout and CV grouped by: {r.group}")
     lines.append(f"  Model comparison ({r.cv_metric}, {len(r.cv_scores)} models, CV):")
     best = max(r.cv_scores.values()) if r.cv_scores else None
     for name, score in sorted(r.cv_scores.items(), key=lambda kv: kv[1], reverse=True):
@@ -58,7 +60,7 @@ def format_audit(a: AuditResult) -> str:
 
     icon = {"leak": "⛔ LEAK", "warn": "⚠ WARN", "info": "· info"}
     if a.leaks:
-        lines.append("  ⛔ TARGET LEAKAGE SUSPECTS — investigate before trusting any score:")
+        lines.append("  ⛔ LEAKAGE SUSPECTS — investigate before trusting any score:")
         for f in a.leaks:
             lines.append(f"     {f.column}: {f.message}")
         lines.append("")
@@ -77,6 +79,8 @@ def model_card(r: TrainResult) -> str:
     md.append(f"- **Best model:** {r.best_model}")
     md.append(f"- **Training rows:** {r.n_rows:,}")
     md.append(f"- **Features:** {r.n_features}")
+    if r.group is not None:
+        md.append(f"- **Holdout and CV grouped by:** `{r.group}`")
     if r.class_labels is not None:
         md.append(f"- **Classes:** {', '.join(str(c) for c in r.class_labels)}")
     md.append("")

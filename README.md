@@ -26,7 +26,7 @@ Most "quick ML" skips the two things that actually bite you:
 
    ```
    $ tabml audit transactions.csv --target fraud
-   ⛔ TARGET LEAKAGE SUSPECTS — investigate before trusting any score:
+   ⛔ LEAKAGE SUSPECTS — investigate before trusting any score:
         settlement_status: predicts 'fraud' almost perfectly alone (AUC 0.998) — likely target leakage
    ⚠ WARN  customer_id: unique per row — looks like an ID; drop before training
    ```
@@ -57,6 +57,27 @@ tabml audit data.csv --target y
 Flags **target leakage**, ID-like and constant columns, high missingness,
 class imbalance, and high-cardinality categoricals.
 
+#### Check an existing split for group overlap
+
+Variants of one clause template can appear in both training and evaluation.
+Give each family a stable ID and each row a partition name. Try the small
+synthetic [ALRM-inspired example](tests/fixtures/clause_families.csv).
+
+```bash
+tabml audit tests/fixtures/clause_families.csv --target risk --group family --split partition
+```
+
+This deliberately exits **2** and reports `2 of 6 groups span multiple splits
+(4 of 12 rows)`. A family shared by any two or more partitions counts once.
+Repeats within one partition are fine. The check uses every row, including
+unlabeled rows. It compares trimmed, case-sensitive IDs and cannot infer
+families from similar text. Missing IDs or fewer than two partitions give
+exit **1**. An audit with no leakage findings exits **0**.
+
+The feature scan excludes both metadata columns and uses grouped folds on
+labeled rows across the CSV. It warns if it cannot form suitable folds.
+To keep final test labels private, omit those labels when auditing.
+
 ### `train` — compare, explain, save
 ```bash
 tabml train data.csv --target y --card model_card.md
@@ -65,6 +86,20 @@ Auto-detects classification vs regression, compares three baselines by
 cross-validated `f1_weighted` / `r2`, evaluates the winner on a held-out split,
 prints **top feature importances**, and (optionally) writes a markdown
 **model card**.
+
+To create a fresh split, start with a CSV containing the group IDs, features
+and target. Remove any old partition column first.
+
+```bash
+tabml train clauses.csv --target risk --group family --cv 3 --test-size 0.2
+```
+
+`GroupShuffleSplit` holds out 20% of **groups** (rounded up). `GroupKFold`
+then compares models on the remaining groups. Each group stays intact, and
+the model never uses the group ID as a feature. Class proportions can vary.
+Leave at least `--cv` training groups and enough examples of every class in
+each training fold. Invalid grouped splits fail without reverting to row
+splitting. Omit `--group` for the original row-based behavior.
 
 ### `serve` — REST API + web dashboard from a model
 ```bash
@@ -102,13 +137,17 @@ issues = audit.audit(df, target="label")     # -> AuditResult (leaks, warnings)
 result = core.train(df, target="label")        # -> TrainResult (metrics, importances)
 core.save(result, "model.joblib")
 preds = core.predict("model.joblib", new_df)
+
+# Check an existing partition, or make fresh grouped splits.
+review = audit.audit(clauses, target="risk", group="family", split="partition")
+grouped = core.train(clauses.drop(columns="partition"), target="risk", group="family", cv=3)
 ```
 
 ## Develop
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                 # 18 tests (core, audit, serving)
+pytest -q
 ```
 
 ## License

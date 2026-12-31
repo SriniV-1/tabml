@@ -13,8 +13,8 @@ from .report import format_audit, format_report, model_card
 
 
 def _train(args: argparse.Namespace) -> int:
-    df = pd.read_csv(args.csv)
-    result = core.train(df, target=args.target, test_size=args.test_size, cv=args.cv)
+    df = pd.read_csv(args.csv, dtype={args.group: "string"} if args.group else None)
+    result = core.train(df, target=args.target, test_size=args.test_size, cv=args.cv, group=args.group)
     print(format_report(result))
     core.save(result, args.out)
     print(f"\n  ✓ model saved → {args.out}")
@@ -40,8 +40,9 @@ def _predict(args: argparse.Namespace) -> int:
 def _audit(args: argparse.Namespace) -> int:
     from .audit import audit
 
-    df = pd.read_csv(args.csv)
-    result = audit(df, target=args.target)
+    metadata = {col: "string" for col in (args.group, args.split) if col}
+    df = pd.read_csv(args.csv, dtype=metadata)
+    result = audit(df, target=args.target, group=args.group, split=args.split)
     print(format_audit(result))
     # non-zero exit if leakage was found, so it's CI-friendly
     return 2 if result.leaks else 0
@@ -70,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--card", default=None, help="also write a markdown model card here")
     t.add_argument("--test-size", type=float, default=0.2, help="held-out fraction")
     t.add_argument("--cv", type=int, default=5, help="cross-validation folds")
+    t.add_argument("--group", help="keep IDs in this column together in holdout and CV")
     t.set_defaults(func=_train)
 
     pr = sub.add_parser("predict", help="predict with a saved model on a CSV")
@@ -81,6 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     au = sub.add_parser("audit", help="pre-flight data audit (leakage + quality checks)")
     au.add_argument("csv", help="path to the CSV to audit")
     au.add_argument("--target", "-t", required=True, help="name of the target column")
+    au.add_argument("--group", help="group ID column to check across partitions (requires --split)")
+    au.add_argument("--split", help="partition column, e.g. train/val/test (requires --group)")
     au.set_defaults(func=_audit)
 
     sv = sub.add_parser("serve", help="serve a saved model as a REST API (needs tabml[serve])")
