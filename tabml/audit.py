@@ -16,6 +16,7 @@ import pandas as pd
 from sklearn.model_selection import cross_val_score
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
+from . import groups
 from .core import CLASSIFICATION, detect_task
 
 LEAK_THRESHOLD = 0.985   # single-feature CV score above this => leakage suspect
@@ -53,7 +54,7 @@ def _encode_single(col: pd.Series) -> np.ndarray:
     return codes.to_numpy().reshape(-1, 1)
 
 
-def _single_feature_score(x: np.ndarray, y: pd.Series, task: str) -> float | None:
+def _single_feature_score(x: np.ndarray, y: pd.Series, task: str, cv=3) -> float | None:
     """Cross-validated score of a shallow tree using only this one feature."""
     try:
         if task == CLASSIFICATION:
@@ -62,21 +63,47 @@ def _single_feature_score(x: np.ndarray, y: pd.Series, task: str) -> float | Non
         else:
             model = DecisionTreeRegressor(max_depth=4, random_state=0)
             scoring = "r2"
-        scores = cross_val_score(model, x, y, cv=3, scoring=scoring)
+        scores = cross_val_score(model, x, y, cv=cv, scoring=scoring)
         return float(scores.mean())
     except Exception:
         return None
 
 
-def audit(df: pd.DataFrame, target: str) -> AuditResult:
+def _overlap(ids: pd.Series, partitions: pd.Series) -> Finding:
+    if partitions.nunique() < 2:
+        raise ValueError("group overlap needs at least two distinct splits")
+    counts = partitions.groupby(ids).nunique()
+    shared = counts.index[counts > 1]
+    rows = ids.isin(shared).sum()
+    return Finding(
+        "leak" if len(shared) else "info", ids.name,
+        f"group overlap across '{partitions.name}': {len(shared)} of {len(counts)} groups "
+        f"span multiple splits ({rows} of {len(ids)} rows)")
+
+
+def audit(
+    df: pd.DataFrame, target: str, *, group: str | None = None, split: str | None = None
+) -> AuditResult:
+    """Optionally check group membership across named partitions of the input."""
     if target not in df.columns:
         raise ValueError(f"target column '{target}' not found in data")
 
-    df = df.dropna(subset=[target])
-    y = df[target]
+    if (group is None) != (split is None):
+        raise ValueError("provide both --group and --split to check group overlap")
+
+    labeled = df[target].notna()
+    y = df.loc[labeled, target]
     task = detect_task(y)
-    features = [c for c in df.columns if c != target]
-    res = AuditResult(task=task, target=target, n_rows=len(df), n_features=len(features))
+    features = [c for c in df.columns if c not in (target, group, split)]
+    res = AuditResult(task=task, target=target, n_rows=len(y), n_features=len(features))
+    if group is not None and split is not None:
+        if len({group, split, target}) != 3:
+            raise ValueError("group, split and target must be different columns")
+        # Even an unlabeled holdout row can belong to a training family.
+        ids = groups.ids(df, group)
+        res.findings.append(_overlap(ids, groups.ids(df, split)))
+
+    df = df.loc[labeled]
 
     # --- class balance ---
     if task == CLASSIFICATION:
@@ -106,20 +133,32 @@ def audit(df: pd.DataFrame, target: str) -> AuditResult:
                 "info", col, f"high-cardinality categorical ({nunique} levels)"))
 
     # --- leakage scan (the headline) ---
-    if len(features) <= MAX_LEAK_FEATURES:
-        for col in features:
-            if df[col].nunique(dropna=True) <= 1:
-                continue
-            score = _single_feature_score(_encode_single(df[col]), y, task)
-            if score is not None and score >= LEAK_THRESHOLD:
-                metric = ("AUC" if (task == CLASSIFICATION and y.nunique() == 2)
-                          else "accuracy" if task == CLASSIFICATION else "R²")
-                res.findings.append(Finding(
-                    "leak", col,
-                    f"predicts '{target}' almost perfectly alone "
-                    f"({metric} {score:.3f}) — likely target leakage"))
-    else:
+    if len(features) > MAX_LEAK_FEATURES:
         res.findings.append(Finding(
             "info", "*", f"{len(features)} features — leakage scan skipped (too wide)"))
+        return res
+
+    cv = 3
+    if group is not None and features:
+        try:
+            cv = groups.folds(ids[labeled], y, 3, classification=task == CLASSIFICATION)
+            if task == CLASSIFICATION and y.nunique() == 2:
+                if any(y.iloc[valid].nunique() < 2 for _, valid in cv):
+                    raise ValueError("a grouped validation fold lacks a class for AUC")
+        except ValueError as error:
+            res.findings.append(Finding("warn", "*", f"feature leakage scan skipped: {error}"))
+            return res
+
+    for col in features:
+        if df[col].nunique(dropna=True) <= 1:
+            continue
+        score = _single_feature_score(_encode_single(df[col]), y, task, cv)
+        if score is not None and score >= LEAK_THRESHOLD:
+            metric = ("AUC" if (task == CLASSIFICATION and y.nunique() == 2)
+                      else "accuracy" if task == CLASSIFICATION else "R²")
+            res.findings.append(Finding(
+                "leak", col,
+                f"predicts '{target}' almost perfectly alone "
+                f"({metric} {score:.3f}) — likely target leakage"))
 
     return res

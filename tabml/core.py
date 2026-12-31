@@ -31,9 +31,11 @@ from sklearn.metrics import (
     r2_score,
     roc_auc_score,
 )
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.model_selection import GroupShuffleSplit, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from . import groups
 
 CLASSIFICATION = "classification"
 REGRESSION = "regression"
@@ -106,6 +108,7 @@ class TrainResult:
     importances: list = field(default_factory=list)
     elapsed_s: float = 0.0
     pipeline: Any = field(default=None, repr=False)
+    group: Optional[str] = None
 
 
 def train(
@@ -114,8 +117,9 @@ def train(
     test_size: float = 0.2,
     cv: int = 5,
     random_state: int = 0,
+    group: str | None = None,
 ) -> TrainResult:
-    """Train and compare candidate models, returning the best fitted pipeline."""
+    """Compare models, optionally keeping groups intact in both holdout and CV."""
     if target not in df.columns:
         raise ValueError(f"target column '{target}' not found in data")
 
@@ -129,10 +133,28 @@ def train(
     if task == CLASSIFICATION:
         class_labels = sorted(y.unique().tolist())
 
-    stratify = y if task == CLASSIFICATION and y.nunique() > 1 else None
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=random_state, stratify=stratify
-    )
+    if group is None:
+        stratify = y if task == CLASSIFICATION and y.nunique() > 1 else None
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=stratify
+        )
+        folds = cv
+    else:
+        if group == target:
+            raise ValueError("group and target must be different columns")
+        ids = groups.ids(X, group)
+        X = X.drop(columns=[group])
+        if X.empty:
+            raise ValueError("grouped training needs at least one feature")
+        splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
+        train_idx, test_idx = next(splitter.split(X, y, ids))
+        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+        if task == CLASSIFICATION and y_train.nunique() < y.nunique():
+            raise ValueError("grouped holdout leaves a class absent from training")
+        if task == REGRESSION and len(y_test) < 2:
+            raise ValueError("grouped regression needs at least two held-out rows for R²")
+        folds = groups.folds(ids.iloc[train_idx], y_train, cv, classification=task == CLASSIFICATION)
 
     cv_metric = "f1_weighted" if task == CLASSIFICATION else "r2"
     pre = build_preprocessor(X)
@@ -141,7 +163,7 @@ def train(
     best_name, best_score, best_pipe = None, -np.inf, None
     for name, model in candidate_models(task).items():
         pipe = Pipeline([("pre", pre), ("model", model)])
-        scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring=cv_metric)
+        scores = cross_val_score(pipe, X_train, y_train, cv=folds, scoring=cv_metric)
         mean = float(scores.mean())
         cv_scores[name] = round(mean, 4)
         if mean > best_score:
@@ -164,6 +186,7 @@ def train(
         importances=feature_importances(best_pipe),
         elapsed_s=round(time.time() - t0, 2),
         pipeline=best_pipe,
+        group=group,
     )
 
 
@@ -200,7 +223,7 @@ def evaluate(pipe: Pipeline, X, y, task: str) -> dict[str, float]:
             "f1_weighted": round(f1_score(y, preds, average="weighted"), 4),
         }
         # ROC-AUC only for binary targets with probability support
-        if len(np.unique(y)) == 2 and hasattr(pipe, "predict_proba"):
+        if len(np.unique(y)) == 2 and len(pipe.classes_) == 2 and hasattr(pipe, "predict_proba"):
             try:
                 proba = pipe.predict_proba(X)[:, 1]
                 metrics["roc_auc"] = round(roc_auc_score(y, proba), 4)
@@ -223,6 +246,7 @@ def save(result: TrainResult, path: str | Path) -> None:
         "pipeline": result.pipeline,
         "task": result.task,
         "target": result.target,
+        "group": result.group,
         "feature_names": result.feature_names,
         "class_labels": result.class_labels,
         "best_model": result.best_model,

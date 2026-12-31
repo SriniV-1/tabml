@@ -1,0 +1,13 @@
+family,partition,notice_days,risk
+termination,train,30,0
+termination,test,7,1
+renewal,train,14,0
+renewal,train,30,1
+assignment,validation,7,0
+assignment,test,14,1
+breach,validation,30,0
+breach,validation,14,1
+payment,test,7,0
+payment,test,30,1
+disclosure,train,14,0
+disclosure,train,7,1
